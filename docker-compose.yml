@@ -1,0 +1,156 @@
+# Docker Compose Configuration for OpenDota
+# This file orchestrates all the required services
+
+services:
+  # PostgreSQL - Main relational database
+  postgres:
+    image: postgres:9.5
+    container_name: odota-postgres
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Cassandra - NoSQL database for large-scale data
+  cassandra:
+    image: cassandra:5.0
+    container_name: odota-cassandra
+    environment:
+      JVM_EXTRA_OPTS: -Dcassandra.skip_wait_for_gossip_to_settle=0
+    volumes:
+      - cassandra-data:/var/lib/cassandra
+    ports:
+      - "9042:9042"
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'describe cluster'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Redis - Caching and job queues
+  redis:
+    image: redis:7
+    container_name: odota-redis
+    volumes:
+      - redis-data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # Elasticsearch - Search and analytics
+  elasticsearch:
+    image: elasticsearch:6.8.23
+    container_name: odota-elasticsearch
+    environment:
+      - cluster.name=docker-cluster
+      - bootstrap.memory_lock=true
+      - bootstrap.system_call_filter=false
+      - 'ES_JAVA_OPTS=-Xms512m -Xmx512m'
+      - discovery.type=single-node
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - elasticsearch-data:/usr/share/elasticsearch/data
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # MinIO - S3-compatible object storage
+  minio:
+    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    container_name: odota-minio
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - minio-data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Parser - Java service for parsing Dota 2 replays
+  parser:
+    image: odota/parser
+    container_name: odota-parser
+    ports:
+      - "5600:5600"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:5600/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Core - Main OpenDota application
+  core:
+    build:
+      context: ./opendota-core
+      dockerfile: Dockerfile
+    container_name: odota-core
+    entrypoint: sleep infinity
+    ports:
+      - '5000:5000'  # Web API
+      - '5100:5100'  # Retriever
+    env_file:
+      - ./opendota-core/.env
+    environment:
+      PARSER_HOST: odota-parser:5600
+      POSTGRES_URL: postgresql://postgres:postgres@odota-postgres/yasp
+      READONLY_POSTGRES_URL: postgresql://readonly:readonly@odota-postgres/yasp
+      REDIS_URL: redis://odota-redis:6379/0
+      CASSANDRA_URL: cassandra://odota-cassandra/yasp
+      ELASTICSEARCH_URL: odota-elasticsearch:9200
+      ARCHIVE_S3_ENDPOINT: http://odota-minio:9000
+      ARCHIVE_S3_KEY_ID: minioadmin
+      ARCHIVE_S3_KEY_SECRET: minioadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      cassandra:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      parser:
+        condition: service_healthy
+    volumes:
+      - ./opendota-core:/usr/src
+      - /usr/src/node_modules
+
+# Persistent data volumes
+volumes:
+  postgres-data:
+    driver: local
+  cassandra-data:
+    driver: local
+  redis-data:
+    driver: local
+  elasticsearch-data:
+    driver: local
+  minio-data:
+    driver: local
